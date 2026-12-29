@@ -6,7 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.view.View
 
-/** Zeichnet ein Wort so, dass sein Fixpunkt-Buchstabe immer an derselben Stelle steht. */
+/** Draws a word so that its pivot letter always stays in the same place. */
 class WordView(context: Context) : View(context) {
     var word = ""
         set(value) { field = value; contentDescription = value; invalidate() }
@@ -23,7 +23,7 @@ class WordView(context: Context) : View(context) {
 
         paint.textSize = 46 * density
         if (word.none { it.isLetterOrDigit() }) {
-            // Emojis bestehen aus mehreren Zeichen und dürfen nicht am Fixpunkt zerteilt werden.
+            // Emojis consist of several characters and must not be split at the pivot.
             paint.color = Color.WHITE
             canvas.drawText(word, x - paint.measureText(word) / 2, height / 2f - (paint.ascent() + paint.descent()) / 2, paint)
             return
@@ -46,4 +46,24 @@ class WordView(context: Context) : View(context) {
     }
 
     companion object { val ACCENT = Color.rgb(255, 107, 94) }
+}
+
+/** Highlights places on the screen. Yellow with an underline is visible on light and dark pages. */
+class MarkView(context: Context) : View(context) {
+    private val fill = Paint().apply { color = Color.argb(90, 255, 193, 7) }
+    private val line = Paint().apply { color = Color.rgb(255, 143, 0) }
+    private val origin = IntArray(2)
+
+    var boxes = emptyList<Box>()
+        set(value) { field = value; invalidate() }
+
+    override fun onDraw(canvas: Canvas) {
+        getLocationOnScreen(origin)
+        canvas.translate(-origin[0].toFloat(), -origin[1].toFloat())
+        val thick = 3 * resources.displayMetrics.density
+        for (box in boxes) {
+            canvas.drawRect(box.left, box.top, box.right, box.bottom, fill)
+            canvas.drawRect(box.left, box.bottom - thick, box.right, box.bottom, line)
+        }
+    }
 }

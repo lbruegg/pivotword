@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Bis ReaderService.listenToReadableApps() die ausgewählten Apps setzt, hört der Dienst nur auf die eigene. -->
+<!-- Until ReaderService.listenToReadableApps() sets the selected apps, the service only listens to its own app. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled"
     android:accessibilityFeedbackType="feedbackGeneric"

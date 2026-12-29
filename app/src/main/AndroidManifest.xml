@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Bewusst keine INTERNET-Berechtigung: gelesener Text kann das Gerät nicht verlassen. -->
+<!-- Deliberately no INTERNET permission: text that is read cannot leave the device. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <queries>
         <intent>

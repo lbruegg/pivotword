@@ -37,9 +37,13 @@ private const val PREFETCH_WORDS = 25
 private const val SCROLL_SETTLE_MS = 700L
 private const val MAX_EMPTY_SCROLLS = 8
 private const val MAX_MISSES = 6
+private const val MAX_SEARCH_SCROLLS = 2
+private const val UNDO_WORDS = 5
+private const val UNDO_SEARCH_SCROLLS = 8
+private const val MARK_AFTER_CLOSE_MS = 6000L
 private const val SYSTEM_UI = "com.android.systemui"
 
-/** Beschriftungen von Bedienelementen und Dateinamen von Bildern sind kein Lesetext. */
+/** Labels of controls and file names of images are not text to read. */
 private val SKIPPED_CLASSES = setOf("android.widget.Button", "android.widget.Image")
 
 class ReaderService : AccessibilityService() {
@@ -50,21 +54,31 @@ class ReaderService : AccessibilityService() {
     private var bubble: View? = null
     private var panel: View? = null
     private var hint: View? = null
+    private var mark: MarkView? = null
     private var panelParams: LayoutParams? = null
     private lateinit var wordView: WordView
     private lateinit var playButton: TextView
     private lateinit var speedLabel: TextView
+    private lateinit var undoButton: TextView
 
     private var lastVisible = emptyList<Fragment>()
     private val words = mutableListOf<Word>()
     private var index = 0
     private var playing = false
-    private var loading = false
     private var atEnd = false
     private var emptyScrolls = 0
     private var misses = 0
     private var readingPackage: String? = null
     private var wpm = 250
+
+    /** Reading position before the last restart in the reading window. */
+    private class Position(val words: List<Word>, val index: Int, val visible: List<Fragment>)
+    private var undo: Position? = null
+    private var scrollsSinceRestart = 0
+    private var search: Runnable? = null
+    private var moved = 0 // Pages by which the running search has moved the text.
+    private var marking = false
+    private var undoing = false
 
     override fun onServiceConnected() {
         wpm = prefs.getInt("wpm", 250)
@@ -74,7 +88,10 @@ class ReaderService : AccessibilityService() {
         showBubbleIfReadable()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent) = showBubbleIfReadable()
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && search == null) followScroll()
+        showBubbleIfReadable()
+    }
 
     private fun showBubbleIfReadable() {
         if (bubble == null && panel == null && targetRoot() != null) showBubble()
@@ -91,25 +108,30 @@ class ReaderService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        bubble?.let { remove(it); bubble = null; showBubble() }
+        bubble?.let {
+            remove(it)
+            bubble = null
+            if (panel == null) showBubble() else { unhidePanel(); markPosition() }
+        }
         panel?.let { windowManager.updateViewLayout(it, panelParams?.also(::placePanel)) }
+        followScroll()
     }
 
-    /** Bedienungshilfe-Fenster liegen über dem Sperrbildschirm, der Text soll dort nicht stehen bleiben. */
+    /** Accessibility windows are shown above the lock screen; the text must not stay visible there. */
     private val screenLock = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) hideAll() else showBubbleIfReadable()
         }
     }
 
-    // --- Text aus der gelesenen App ---
+    // --- Text from the app being read ---
 
-    // Als Feld gehalten, weil SharedPreferences nur schwache Referenzen auf Listener hat.
+    // Kept as a field because SharedPreferences only holds weak references to listeners.
     private val appsChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> listenToReadableApps() }
 
-    /** Android schickt dem Dienst danach nur noch Ereignisse der ausgewählten Apps. */
+    /** After this, Android only sends the service events from the selected apps. */
     private fun listenToReadableApps() {
-        // Eine leere Liste hieße für Android "alle Apps", deshalb dann nur die eigene.
+        // To Android, an empty list would mean "all apps", so use only our own in that case.
         val names = prefs.readableApps.ifEmpty { setOf(packageName) }.toTypedArray()
         val info = serviceInfo ?: return
         if (names.contentEquals(info.packageNames)) return
@@ -117,15 +139,15 @@ class ReaderService : AccessibilityService() {
         serviceInfo = info
     }
 
-    /** Fenster im Vordergrund, falls die App ausgewählt ist; beim Lesen nur die App, aus der gelesen wird. */
+    /** Window in the foreground if its app is selected; while reading, only the app being read. */
     private fun targetRoot(): AccessibilityNodeInfo? = rootInActiveWindow?.takeIf {
         val name = it.packageName?.toString()
         name in prefs.readableApps && (panel == null || name == readingPackage)
     }
 
     /**
-     * Der Textbereich: das innerste scrollbare Element, das fast so groß ist wie das größte.
-     * So gewinnt die Liste gegen den Pager, in dem sie liegt. Ohne Scrollbereich das ganze Fenster.
+     * The text area: the innermost scrollable element that is almost as large as the largest one.
+     * That way a list wins over the pager that contains it. Without a scrollable area, the whole window.
      */
     private fun textArea(): AccessibilityNodeInfo? {
         val root = targetRoot() ?: return null
@@ -143,12 +165,12 @@ class ReaderService : AccessibilityService() {
         root.getBoundsInScreen(bounds)
         val window = bounds.width().toLong() * bounds.height()
         val largest = candidates.maxOfOrNull { it.second } ?: 0
-        // Passt der Text auf eine Seite, ist oft nur eine kleine Leiste scrollbar. Die ist nicht gemeint.
+        // If the text fits on one page, often only a small bar is scrollable. That is not the one we want.
         if (largest < window / 4) return root
         return candidates.last { it.second >= largest * 0.7 }.first
     }
 
-    /** Seitlich zu blättern hieße, den Tab, das Kapitel oder die Mail zu wechseln. */
+    /** Scrolling sideways would switch the tab, the chapter or the mail. */
     private fun scrollsSideways(node: AccessibilityNodeInfo): Boolean {
         val name = node.className?.toString().orEmpty()
         if (name.endsWith("ViewPager") || name.endsWith("HorizontalScrollView")) return true
@@ -165,11 +187,11 @@ class ReaderService : AccessibilityService() {
             if (!node.isVisibleToUser || node.isEditable || node.isPassword || node.className?.toString() in SKIPPED_CLASSES) return
             val before = found.size
             for (i in 0 until node.childCount) node.getChild(i)?.let(::visit)
-            // Der Text eines Elternelements wiederholt oft nur den seiner Kinder.
+            // The text of a parent element often just repeats that of its children.
             val text = node.text?.toString()
             if (found.size > before || text.isNullOrBlank()) return
             node.getBoundsInScreen(bounds)
-            // Browser melden auch Text außerhalb des Bildschirms als sichtbar, aber höchstens als schmalen Streifen.
+            // Browsers also report text outside the screen as visible, but at most as a thin strip.
             if (bounds.intersect(areaBounds) && bounds.height() > dp(2)) {
                 found += Fragment(text, bounds.left, bounds.top, bounds.right, bounds.bottom)
                 nodes += node
@@ -179,13 +201,28 @@ class ReaderService : AccessibilityService() {
         return found
     }
 
-    /** Der Rahmen eines Elements ist am Bildschirmrand abgeschnitten, die Buchstaben verraten die Stelle trotzdem. */
-    private fun letterAt(node: AccessibilityNodeInfo, length: Int, at: Point): Int? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
-        var asked = 0
-        var failed = false
-        // Chrome antwortet manchmal noch auf die vorige Anfrage. Das zeigt sich nur, wenn die eine andere Anzahl hatte.
-        fun ask(start: Int, count: Int): List<Box?>? {
+    /** Positions of the letters of an element, as far as the app reports them. */
+    private inner class Letters(private val node: AccessibilityNodeInfo, private val length: Int) {
+        private var asked = 0
+        var failed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+            private set
+        var whole = Box(0f, 0f, 0f, 0f)
+            private set
+
+        init {
+            // While Chrome is still loading the positions, it reports the whole paragraph for every letter,
+            // and for single spaces even afterwards.
+            var tries = 0
+            while (true) {
+                val first = ask(0, minOf(3, length)) ?: break
+                whole = Rect().also(node::getBoundsInScreen).let { Box(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat()) }
+                if (first.any { it != whole }) break
+                if (length == 1 || ++tries > 10) failed = true else SystemClock.sleep(50)
+            }
+        }
+
+        // Chrome sometimes still answers the previous request. That only shows if it asked for a different count.
+        private fun ask(start: Int, count: Int): List<Box?>? {
             if (failed || count == 0) return null
             asked = if (count == asked && count > 1) count - 1 else count
             repeat(5) {
@@ -196,21 +233,35 @@ class ReaderService : AccessibilityService() {
             failed = true
             return null
         }
-        // Solange Chrome die Positionen noch lädt, nennt es für jeden Buchstaben den ganzen Absatz,
-        // für einzelne Leerzeichen auch danach.
-        var whole: Box
-        var tries = 0
-        while (true) {
-            val first = ask(0, minOf(3, length)) ?: return null
-            whole = Rect().also(node::getBoundsInScreen).let { Box(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat()) }
-            if (first.any { it != whole }) break
-            if (length == 1 || ++tries > 10) return null
-            SystemClock.sleep(50)
+
+        /** At most [count] frames, sometimes one less; null for letters without a frame of their own. */
+        fun boxes(start: Int, count: Int): List<Box?>? = ask(start, count)?.map { box -> box.takeIf { it != whole } }
+    }
+
+    /** The frame of an element is cut off at the edge of the screen, but its letters still reveal the position. */
+    private fun letterAt(node: AccessibilityNodeInfo, length: Int, at: Point): Int? {
+        val letters = Letters(node, length)
+        if (letters.failed) return null
+        // Above the paragraph, its topmost visible line counts, not its start outside the screen.
+        return letterAt(length, at.x.toFloat(), at.y.toFloat().coerceAtLeast(letters.whole.top + 1), letters::boxes)
+            .takeUnless { letters.failed }
+    }
+
+    /** The frame including the part outside the screen, for estimates. Null if its position can't be determined. */
+    private fun wholeFrame(area: AccessibilityNodeInfo, node: AccessibilityNodeInfo, visible: Fragment): Fragment? {
+        val screen = Rect().also(node::getBoundsInScreen)
+        val bounds = Rect().also(area::getBoundsInScreen)
+        // Android cuts off this frame but reports the full height here. Browsers don't cut it off.
+        @Suppress("DEPRECATION")
+        val height = maxOf(Rect().also(node::getBoundsInParent).height(), screen.height())
+        return when {
+            screen.height() == height -> visible.copy(top = screen.top, bottom = screen.bottom)
+            AccessibilityAction.ACTION_SCROLL_BACKWARD !in area.actionList || screen.top > bounds.top ->
+                visible.copy(top = screen.top, bottom = screen.top + height)
+            AccessibilityAction.ACTION_SCROLL_FORWARD !in area.actionList || screen.bottom < bounds.bottom ->
+                visible.copy(top = screen.bottom - height, bottom = screen.bottom)
+            else -> null
         }
-        // Über dem Absatz zählt dessen oberste sichtbare Zeile, nicht der Anfang außerhalb des Bildschirms.
-        return letterAt(length, at.x.toFloat(), at.y.toFloat().coerceAtLeast(whole.top + 1)) { start, count ->
-            ask(start, count)?.map { box -> box.takeIf { it != whole } }
-        }.takeUnless { failed }
     }
 
     @TargetApi(Build.VERSION_CODES.O)
@@ -226,7 +277,7 @@ class ReaderService : AccessibilityService() {
         }
     }
 
-    /** Übernimmt, was auf dem Bildschirm neu ist. Falsch, wenn es nichts Neues gab. */
+    /** Adds what is new on the screen. False if there was nothing new. */
     private fun appendUnread(area: AccessibilityNodeInfo, nodes: MutableList<AccessibilityNodeInfo> = mutableListOf()): Boolean {
         val visible = visibleFragments(area, nodes)
         if (visible.isEmpty()) return false
@@ -236,45 +287,89 @@ class ReaderService : AccessibilityService() {
         return new.isNotEmpty()
     }
 
-    // --- Ablauf ---
+    // --- Reading ---
 
-    /** Beginnt oben auf dem Bildschirm oder, falls angegeben, beim Satz an dieser Stelle. */
+    /** Starts at the top of the screen or, if given, with the sentence at this point. */
     private fun startReading(at: Point? = null) {
-        // Ein entferntes Fenster bekommt noch die Tipps, die schon unterwegs waren.
-        if (panel != null) return
-        hideHint()
-        lastVisible = emptyList()
-        words.clear()
-        index = 0
-        atEnd = false
-        loading = false
-        emptyScrolls = 0
-        val area = textArea()
-        val nodes = mutableListOf<AccessibilityNodeInfo>()
-        if (area == null || !appendUnread(area, nodes)) {
-            showHint(R.string.no_text)
-            return
-        }
-        if (at != null) {
-            val hit = fragmentAt(lastVisible, at.x, at.y)
-            val fragment = lastVisible[hit]
-            val offset = letterAt(nodes[hit], fragment.text.length, at) ?: estimatedOffset(fragment, at.x, at.y)
-            index = sentenceAt(lastVisible, hit, offset)
-        }
-        readingPackage = area.packageName?.toString()
+        // A removed window still receives taps that were already on their way.
+        if (panel != null || !load(at)) return
         bubble?.let(::remove)
         bubble = null
         showPanel()
         play()
     }
 
+    /** Restarts at another place while the reading window is open; the previous place can be restored. */
+    private fun restartAt(at: Point) {
+        val before = Position(words.toList(), index, lastVisible)
+        if (!load(at)) {
+            words.clear()
+            words += before.words
+            index = before.index
+            lastVisible = before.visible
+            return markPosition()
+        }
+        undo = before
+        scrollsSinceRestart = 0
+        undoButton.visibility = View.VISIBLE
+        play()
+    }
+
+    /** Only continues at the old place once it has been found. Until then, the current one stays valid. */
+    private fun undoRestart() {
+        val before = undo ?: return
+        pause()
+        clearMark()
+        undoing = true
+        playButton.text = "❚❚" // Until the place is found, a tap cancels the search.
+        val start = (before.index - 1 - UNDO_WORDS).coerceAtLeast(0)
+        val scrolls = scrollsSinceRestart + UNDO_SEARCH_SCROLLS
+        searchAfter(settleTime()) {
+            searchPosition(before.words, start, scrolls, rebuild = true, missing = { clearMark(); pause(); showHint(R.string.undo_failed) }) {
+                index = start
+                undo = null
+                undoButton.visibility = View.INVISIBLE
+                play()
+            }
+        }
+    }
+
+    /** Reads the screen from scratch. False if there is no text. */
+    private fun load(at: Point?): Boolean {
+        hideHint()
+        stopSearch()
+        clearMark()
+        lastVisible = emptyList()
+        words.clear()
+        index = 0
+        atEnd = false
+        emptyScrolls = 0
+        moved = 0
+        val area = textArea()
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        if (area == null || !appendUnread(area, nodes)) {
+            showHint(R.string.no_text)
+            return false
+        }
+        if (at != null) {
+            val hit = fragmentAt(lastVisible, at.x, at.y)
+            val fragment = lastVisible[hit]
+            val offset = letterAt(nodes[hit], fragment.text.length, at)
+                ?: estimatedOffset(wholeFrame(area, nodes[hit], fragment) ?: fragment, at.x, at.y)
+            index = sentenceAt(lastVisible, hit, offset)
+        }
+        readingPackage = area.packageName?.toString()
+        return true
+    }
+
     private fun play() {
         if (words.isEmpty()) return
         if (index >= words.size) {
-            // Nach "Ende" erneut versuchen, etwa weil zum nächsten Kapitel gewischt wurde.
+            // Try again after "End", for example because the user swiped to the next chapter.
             atEnd = false
             emptyScrolls = 0
         }
+        clearMark()
         playing = true
         playButton.text = "❚❚"
         panel?.keepScreenOn = true
@@ -299,7 +394,7 @@ class ReaderService : AccessibilityService() {
                 wordView.word = word.text
                 handler.postDelayed(this, delayMs(word, wpm))
             }
-            // Das Auslesen dauert länger als ein Wort und fällt deshalb möglichst in eine Satzpause.
+            // Reading the screen takes longer than a word, so it is done during a pause between sentences if possible.
             val left = words.size - index
             if (left <= PREFETCH_WORDS && (left <= PREFETCH_WORDS / 3 || word != null && endsSentence(word))) loadMore()
             if (word != null) return
@@ -312,30 +407,183 @@ class ReaderService : AccessibilityService() {
         }
     }
 
-    /** Erst lesen, was schon da ist (nachgeladen oder von Hand gescrollt), dann weiterscrollen. */
+    /** First read what is already there (loaded later or scrolled by hand), then scroll on. */
     private fun loadMore() {
-        if (loading || atEnd) return
-        // Kurz kein Fenster heißt nicht Ende; der nächste Aufruf versucht es wieder, watch räumt notfalls auf.
+        if (search != null || atEnd) return
+        // Briefly having no window is not the end; the next call tries again, and watch cleans up if necessary.
         val area = textArea() ?: return
         if (appendUnread(area)) {
             emptyScrolls = 0
             return
         }
-        // Bilder oder sehr lange Absätze füllen ganze Bildschirme ohne neuen Text.
+        // Images or very long paragraphs fill whole screens without any new text.
         if (emptyScrolls >= MAX_EMPTY_SCROLLS || !area.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
             atEnd = true
             return
         }
         emptyScrolls++
-        loading = true
-        handler.postDelayed({ loading = false }, SCROLL_SETTLE_MS)
+        scrollsSinceRestart++
+        searchAfter(SCROLL_SETTLE_MS) {}
     }
 
     private fun back() {
         if (words.isEmpty()) return
-        // index zeigt auf das nächste Wort, angezeigt wird index - 1.
+        // index points to the next word; the one shown is index - 1.
         index = previousSentence(words, (index - 1).coerceAtLeast(0))
-        if (playing) play() else wordView.word = words[index++].text
+        if (playing) return play()
+        wordView.word = words[index++].text
+        markPosition()
+    }
+
+    private fun playOrPause() = if (playing || undoing) markPosition() else play()
+
+    // --- Reading position in the text ---
+
+    private fun markPosition() {
+        pause()
+        clearMark()
+        marking = true
+        markWord(MAX_SEARCH_SCROLLS)
+    }
+
+    private fun clearMark() {
+        marking = false
+        undoing = false
+        handler.removeCallbacks(markAgain)
+        if (panel != null) mark?.boxes = emptyList() else removeMark()
+    }
+
+    private val removeMark = Runnable { removeMark() }
+
+    private fun removeMark() {
+        handler.removeCallbacks(removeMark)
+        mark?.let(::remove)
+        mark = null
+    }
+
+    /** If the text moves, the highlight moves along; without the reading window it disappears. */
+    private fun followScroll() {
+        if (panel == null) return removeMark()
+        if (!marking) return
+        mark?.boxes = emptyList()
+        handler.removeCallbacks(markAgain)
+        handler.postDelayed(markAgain, 400)
+    }
+
+    private val markAgain = Runnable { if (search == null && marking) markWord(0) }
+
+    private fun stopSearch() {
+        search?.let(handler::removeCallbacks)
+        search = null
+    }
+
+    /** index points to the next word. */
+    private fun shownWord() = (index - 1).coerceIn(0, words.lastIndex)
+
+    /** Right after scrolling, the text has to settle first. */
+    private fun settleTime() = if (search != null) SCROLL_SETTLE_MS else 0
+
+    /** Highlights the word shown and scrolls at most [scrolls] times to find it. */
+    private fun markWord(scrolls: Int) {
+        val spoken = words.toList()
+        val at = shownWord()
+        // If a cancelled search has moved the page, the word is only visible again after scrolling back.
+        val missing = { if (scrolls > 0) markWord(0) }
+        searchAfter(settleTime()) { searchPosition(spoken, at, scrolls, missing = missing) { if (!playing) mark?.boxes = it } }
+    }
+
+    /** While search is set, loadMore doesn't scroll, and scroll events count as our own. */
+    private fun searchAfter(wait: Long, step: () -> Unit) {
+        stopSearch()
+        val next = Runnable { search = null; step() }
+        search = next
+        handler.postDelayed(next, wait)
+    }
+
+    private fun inReadingArea(step: (AccessibilityNodeInfo) -> Unit) {
+        // After closing, no other selected app may be read or scrolled.
+        val area = textArea()?.takeIf { it.packageName?.toString() == readingPackage }
+        if (area != null) return step(area)
+        // For example because of the notifications. If the app stays away, watch closes the reading window.
+        if (panel != null) searchAfter(SCROLL_SETTLE_MS) { inReadingArea(step) }
+    }
+
+    private fun searchPosition(
+        spoken: List<Word>, at: Int, scrolls: Int, rebuild: Boolean = false, missing: () -> Unit = {}, found: (List<Box>) -> Unit,
+    ): Unit = inReadingArea { area ->
+        fun again(scrolls: Int) = searchPosition(spoken, at, scrolls, rebuild, missing, found)
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val visible = visibleFragments(area, nodes)
+        val visibleWords = toWords(visible)
+        val hit = findWord(spoken, at, visibleWords)
+        var below = false
+        if (hit != null) {
+            val (number, letters) = wordPlace(visible, hit)
+            val place = placeOnScreen(area, nodes[number], visible[number], letters)
+            below = place.below
+            if (place.boxes.isNotEmpty() || place.unknown || scrolls == 0) {
+                if ((moved != 0 || rebuild) && panel != null) {
+                    // Continue with what is visible now, otherwise the page would be read twice.
+                    words.clear()
+                    words += spoken.take(at + 1) + visibleWords.drop(hit + 1)
+                    index = minOf(index, words.size)
+                    lastVisible = visible
+                    atEnd = false
+                    emptyScrolls = 0
+                }
+                moved = 0
+                return@inReadingArea found(place.boxes)
+            }
+        }
+        if (scrolls > 0 && scroll(area, below)) {
+            moved += if (below) 1 else -1
+            searchAfter(SCROLL_SETTLE_MS) { again(scrolls - 1) }
+        } else if (hit != null && scrolls > 0) {
+            again(0)
+        } else {
+            scrollBack(missing)
+        }
+    }
+
+    private fun scroll(area: AccessibilityNodeInfo, down: Boolean) = area.performAction(
+        if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,
+    )
+
+    /** After an unsuccessful search, back to the page where it started. */
+    private fun scrollBack(done: () -> Unit): Unit = inReadingArea { area ->
+        if (moved == 0 || !scroll(area, moved < 0)) return@inReadingArea done()
+        moved += if (moved < 0) 1 else -1
+        searchAfter(SCROLL_SETTLE_MS) { scrollBack(done) }
+    }
+
+    private class Place(val boxes: List<Box>, val below: Boolean = false, val unknown: Boolean = false)
+
+    /** Frames of a word, one per line. Empty if it is not visible at the moment. */
+    private fun placeOnScreen(area: AccessibilityNodeInfo, node: AccessibilityNodeInfo, fragment: Fragment, word: IntRange): Place {
+        val letters = Letters(node, fragment.text.length)
+        // One letter more, because the answer may contain one less.
+        val count = word.last - word.first + 1
+        val boxes = letters.boxes(word.first, minOf(count + 1, fragment.text.length - word.first))?.take(count)
+            ?: listOf(estimatedLine(wholeFrame(area, node, fragment) ?: return Place(emptyList(), unknown = true), word.first))
+        val bounds = Rect().also(area::getBoundsInScreen)
+        val known = boxes.filterNotNull()
+        if (known.isEmpty()) {
+            // Text fields only know the visible letters.
+            val firstVisible = (0 until fragment.text.length step 1000).firstNotNullOfOrNull { start ->
+                letters.boxes(start, minOf(1000, fragment.text.length - start))?.indexOfFirst { it != null }?.takeIf { it >= 0 }?.plus(start)
+            }
+            // Only the empty edge of the paragraph is on screen: its position tells the direction.
+            return Place(emptyList(), if (firstVisible != null) word.first > firstVisible else fragment.top > bounds.centerY())
+        }
+        // Lines cut off at the edge only count if enough of them is visible.
+        val visible = known.filter {
+            val height = minOf(it.bottom, bounds.bottom.toFloat()) - maxOf(it.top, bounds.top.toFloat())
+            height >= dp(12) || height > 0 && it.top > bounds.top && it.bottom < bounds.bottom
+        }
+        val lines = visible.groupBy { it.top }.values.map { line ->
+            Box(line.minOf { it.left }, line.first().top, line.maxOf { it.right }, line.maxOf { it.bottom })
+        }
+        return Place(lines, known.first().top > bounds.centerY())
     }
 
     private fun changeSpeed(by: Int) {
@@ -344,17 +592,23 @@ class ReaderService : AccessibilityService() {
         speedLabel.text = "$wpm"
     }
 
-    /** Verlässt man die App, kommen keine Ereignisse mehr; deshalb wird kurz nachgesehen. */
+    /** After leaving the app, no more events arrive, so check regularly. */
     private val watch = object : Runnable {
         override fun run() {
             val front = rootInActiveWindow?.packageName?.toString()
+            val before = misses
             misses = when {
                 targetRoot() != null -> 0
-                front == null -> misses + 1 // Kurz kein Fenster heißt nicht, dass die App weg ist.
-                front == SYSTEM_UI -> misses + 1 // Benachrichtigungen angesehen: Lesestelle behalten.
+                front == null -> misses + 1 // Briefly having no window doesn't mean the app is gone.
+                front == SYSTEM_UI -> misses + 1 // Looking at notifications: keep the reading position.
                 else -> misses + MAX_MISSES / 2
             }
-            if (misses > 0 && front != null && playing) pause()
+            if (misses > 0 && front != null && playing) {
+                pause()
+                marking = true
+            }
+            // The highlight has no business on top of another app; it comes back afterwards.
+            if (misses >= 2 || misses == 0 && before > 0 || panel == null && front != null && front != readingPackage) followScroll()
             if (misses >= MAX_MISSES) closePanel() else handler.postDelayed(this, 1000)
         }
     }
@@ -365,7 +619,7 @@ class ReaderService : AccessibilityService() {
         handler.postDelayed(watch, 1000)
     }
 
-    // --- Fenster ---
+    // --- Windows ---
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
@@ -411,9 +665,13 @@ class ReaderService : AccessibilityService() {
         startWatch()
     }
 
-    /** Liegt anstelle der Blase über der App, bis die Startstelle angetippt ist. */
+    /** Covers the app in place of the bubble until the starting point has been tapped. */
     private fun showStartPicker() {
-        if (panel != null) return
+        val wasPlaying = playing
+        pause()
+        stopSearch()
+        clearMark()
+        panel?.visibility = View.GONE
         bubble?.let(::remove)
         val view = View(this).apply {
             setBackgroundColor(Color.argb(70, 0, 0, 0))
@@ -428,10 +686,17 @@ class ReaderService : AccessibilityService() {
             if (event.actionMasked == MotionEvent.ACTION_UP && bubble === view) {
                 remove(view)
                 bubble = null
-                showBubble()
-                // Wischen bricht die Auswahl ab.
+                // Swiping cancels the selection.
                 val tapped = abs(event.rawX - downX) <= slop && abs(event.rawY - downY) <= slop
-                if (tapped) startReading(Point(event.rawX.toInt(), event.rawY.toInt()))
+                val at = Point(event.rawX.toInt(), event.rawY.toInt())
+                if (panel == null) {
+                    showBubble()
+                    if (tapped) startReading(at)
+                } else {
+                    unhidePanel()
+                    // If a cancelled search has moved the page, markPosition brings it back.
+                    if (tapped) restartAt(at) else if (wasPlaying && moved == 0) play() else markPosition()
+                }
             }
             true
         }
@@ -440,7 +705,12 @@ class ReaderService : AccessibilityService() {
         showHint(R.string.pick_start)
     }
 
-    /** Ein Toast bliebe ab Android 13 unsichtbar, weil die App keine Benachrichtigungen schicken darf. */
+    private fun unhidePanel() {
+        hideHint()
+        panel?.visibility = View.VISIBLE
+    }
+
+    /** A toast would be invisible from Android 13 on, because the app may not send notifications. */
     private fun showHint(text: Int) {
         hideHint()
         val view = TextView(this).apply {
@@ -474,9 +744,20 @@ class ReaderService : AccessibilityService() {
         params.y = screen.height() / 4
     }
 
+    /** Lies below the reading window and lets all touches through. */
+    private fun showMarkView() {
+        removeMark()
+        val view = MarkView(this)
+        windowManager.addView(view, overlayParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply {
+            flags = flags or LayoutParams.FLAG_NOT_TOUCHABLE
+        })
+        mark = view
+    }
+
     private fun showPanel() {
+        showMarkView()
         val params = overlayParams(0, LayoutParams.WRAP_CONTENT).also(::placePanel)
-        // Der Text kann aus einem geschützten Fenster stammen, etwa einem Inkognito-Tab.
+        // The text may come from a protected window, such as an incognito tab.
         params.flags = params.flags or LayoutParams.FLAG_SECURE
         wordView = WordView(this)
         val view = LinearLayout(this).apply {
@@ -496,7 +777,7 @@ class ReaderService : AccessibilityService() {
             row.addView(this, LinearLayout.LayoutParams(0, dp(52), 1f))
         }
         button("⏮\uFE0E", R.string.sentence_back, ::back)
-        playButton = button("❚❚", R.string.play_pause) { if (playing) pause() else play() }
+        playButton = button("❚❚", R.string.play_pause, ::playOrPause)
         button("−", R.string.slower) { changeSpeed(-25) }
         speedLabel = TextView(this).apply {
             text = "$wpm"
@@ -506,13 +787,34 @@ class ReaderService : AccessibilityService() {
             row.addView(this, LinearLayout.LayoutParams(0, dp(52), 1f))
         }
         button("+", R.string.faster) { changeSpeed(25) }
-        button("✕", R.string.close, ::closePanel)
+        button("⌖", R.string.pick_new_start) { if (panel != null && bubble == null) showStartPicker() }
+        undoButton = button("↶", R.string.undo_restart, ::undoRestart).apply { visibility = View.INVISIBLE }
+        button("✕", R.string.close, ::closeByHand)
         view.addView(row, LinearLayout.LayoutParams(-1, -2))
-        dragOrTap(wordView, view, params, { if (playing) pause() else play() }) {}
+        dragOrTap(wordView, view, params, ::playOrPause) {}
         windowManager.addView(view, params)
         panel = view
         panelParams = params
         startWatch()
+    }
+
+    /** The reading position stays highlighted for a moment, to continue reading normally. */
+    private fun closeByHand() {
+        if (panel == null) return // Second tap on a window that is already gone.
+        val spoken = words.toList()
+        val at = shownWord()
+        val wait = settleTime()
+        // Pausing has already scrolled back. Whatever was moved after that should stay as it is.
+        val scrolls = if (playing || search != null) MAX_SEARCH_SCROLLS else 0
+        closePanel()
+        searchAfter(wait) {
+            searchPosition(spoken, at, scrolls) {
+                showMarkView()
+                mark?.boxes = it
+                handler.postDelayed(removeMark, MARK_AFTER_CLOSE_MS)
+                searchAfter(400) {} // Wait for late events from our own scrolling.
+            }
+        }
     }
 
     private fun closePanel() {
@@ -527,6 +829,12 @@ class ReaderService : AccessibilityService() {
         panel?.let(::remove)
         bubble = null
         panel = null
+        undo = null
+        search = null
+        moved = 0
+        marking = false
+        undoing = false
+        removeMark()
         hideHint()
         lastVisible = emptyList()
         words.clear()
@@ -568,7 +876,7 @@ class ReaderService : AccessibilityService() {
                 }
                 MotionEvent.ACTION_UP -> {
                     handler.removeCallbacks(longPress)
-                    // Ist die App gerade beschäftigt, kommt das Loslassen vor dem fälligen longPress an.
+                    // If the app is busy, the release arrives before the longPress that is due.
                     val long = handle.isLongClickable && event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()
                     if (dragging) onMoved() else if (!held) { if (long) longPress.run() else view.performClick() }
                 }

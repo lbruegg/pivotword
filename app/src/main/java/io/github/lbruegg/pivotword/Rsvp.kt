@@ -1,23 +1,25 @@
 package io.github.lbruegg.pivotword
 
+import kotlin.math.sqrt
+
 data class Word(val text: String, val endsParagraph: Boolean = false)
 
 private const val CLOSERS = "\"'”’»)]*"
 
-/** Ein Textstück mit seiner Position auf dem Bildschirm, so wie Android es liefert. */
+/** A piece of text with its position on the screen, as Android reports it. */
 data class Fragment(val text: String, val left: Int, val top: Int, val right: Int, val bottom: Int) {
     fun continuesWith(next: Fragment): Boolean {
         val overlap = minOf(bottom, next.bottom) - maxOf(top, next.top)
         val sameLine = overlap > minOf(height, next.height) / 4
-        // Bricht die Zeile genau an einem Link um, verrät nur das Leerzeichen am Rand den Zusammenhang.
+        // If the line breaks right at a link, only the space at the edge shows that the pieces belong together.
         val nextLine = next.top >= bottom && next.top - bottom < next.height &&
             (text.last().isWhitespace() || next.text.first().isWhitespace())
         return sameLine || nextLine
     }
 
-    /** Browser lassen das Leerzeichen neben Links oft weg. Dann verrät es nur die Lücke auf dem Bildschirm. */
+    /** Browsers often leave out the space next to links. Then only the gap on the screen gives it away. */
     fun needsSpaceBefore(next: Fragment): Boolean {
-        // Bei umgebrochenem Text reicht der Rahmen über alle Zeilen, die Lücke ist dann nicht messbar.
+        // The frame of wrapped text spans all its lines, so the gap can't be measured.
         val wrapped = maxOf(height, next.height) > minOf(height, next.height) * 3 / 2
         if (!wrapped) return next.left - right > height / 12
         return next.text.first().isLetterOrDigit() && (text.last().isLetterOrDigit() || text.last() in ".,;:!?")
@@ -27,13 +29,13 @@ data class Fragment(val text: String, val left: Int, val top: Int, val right: In
 }
 
 fun toWords(fragments: List<Fragment>): List<Word> = toParagraphs(fragments).flatMap { paragraph ->
-    // Nach Gedankenstrichen trennen, sonst werden zwei Wörter zu einem langen.
+    // Split after dashes, otherwise two words become one long word.
     val parts = paragraph.replace(Regex("(?<=\\p{L})([—–])(?=\\p{L})"), "$1 ")
         .split(Regex("\\s+")).filter { it.isNotEmpty() }
     parts.mapIndexed { i, part -> Word(part, i == parts.lastIndex) }
 }
 
-/** Webseiten zerteilen Absätze an jedem Link; hier werden die Stücke wieder zusammengesetzt. */
+/** Web pages split paragraphs at every link; this puts the pieces back together. */
 private fun toParagraphs(fragments: List<Fragment>): List<String> {
     val paragraphs = mutableListOf<StringBuilder>()
     var previous: Fragment? = null
@@ -50,7 +52,7 @@ private fun toParagraphs(fragments: List<Fragment>): List<String> {
 fun endsSentence(word: Word): Boolean =
     word.endsParagraph || word.text.trimEnd { it in CLOSERS }.lastOrNull()?.let { it in ".!?…" } == true
 
-/** Index des Buchstabens, an dem das Auge ruhen soll. */
+/** Index of the letter the eye should rest on. */
 fun pivotIndex(text: String): Int {
     val first = text.indexOfFirst { it.isLetterOrDigit() }
     if (first < 0) return text.length / 2
@@ -75,34 +77,34 @@ fun delayMs(word: Word, wpm: Int): Long {
     return (60_000.0 / wpm * (pause + long)).toLong()
 }
 
-/** Anfang des aktuellen Satzes; steht man schon dort, der des vorherigen. */
+/** Start of the current sentence, or of the previous one if already there. */
 fun previousSentence(words: List<Word>, index: Int): Int {
     var i = index - 1
     while (i > 0 && !endsSentence(words[i - 1])) i--
     return i.coerceAtLeast(0)
 }
 
-/** Index des Textstücks an einem Punkt auf dem Bildschirm, neben dem Text das nächste auf der Höhe oder darunter. */
+/** Index of the piece of text at a point on the screen; beside the text, the nearest one level with it or below. */
 fun fragmentAt(fragments: List<Fragment>, x: Int, y: Int): Int =
     fragments.indices.filter { fragments[it].bottom > y }.minByOrNull {
         val down = maxOf(fragments[it].top - y, 0)
         val aside = maxOf(fragments[it].left - x, x - fragments[it].right, 0)
-        down * 4 + aside // Rechts neben einer kurzen Zeile ist eher diese gemeint als die nächste.
+        down * 4 + aside // To the right of a short line, that line is more likely meant than the next one.
     } ?: fragments.indices.maxBy { fragments[it].bottom }
 
-/** Rahmen eines Buchstabens auf dem Bildschirm. */
+/** Frame of a letter on the screen. */
 data class Box(val left: Float, val top: Float, val right: Float, val bottom: Float)
 
 private const val LETTERS_PER_REQUEST = 1000
 private const val LETTERS_PER_LINE = 300
 
 /**
- * Stelle des Buchstabens, der dem Punkt am nächsten ist, oder null, wenn keine Positionen bekannt sind.
- * [boxes] liefert die Rahmen ab einer Stelle. Das ist langsam, deshalb wird die Zeile durch Halbieren gesucht.
+ * Position of the letter closest to the point, or null if no letter positions are known.
+ * [boxes] returns the frames from a given position on. That is slow, so the line is found by bisection.
  */
 fun letterAt(length: Int, x: Float, y: Float, boxes: (start: Int, count: Int) -> List<Box?>?): Int? {
     fun from(start: Int, count: Int) = boxes(start, minOf(count, length - start)).orEmpty()
-    // Browser kennen alle Buchstaben, Textfelder nur die sichtbaren.
+    // Browsers know all letters, text fields only the visible ones.
     var low = if (from(0, 10).any { it != null }) 0 else (0 until length step LETTERS_PER_REQUEST).firstNotNullOfOrNull { start ->
         from(start, LETTERS_PER_REQUEST).indexOfFirst { it != null }.takeIf { it >= 0 }?.plus(start)
     } ?: return null
@@ -110,27 +112,27 @@ fun letterAt(length: Int, x: Float, y: Float, boxes: (start: Int, count: Int) ->
     var high = length
     while (low < high) {
         val middle = (low + high) / 2
-        // Zeilenumbrüche haben oft keinen Rahmen, dann zählt der nächste Buchstabe. Ohne den ist der Bildschirm zu Ende.
+        // Line breaks often have no frame, then the next letter counts. Without one, the screen ends here.
         val box = from(middle, 10).firstOrNull { it != null }
         if (box != null && box.bottom <= y) low = middle + 1 else high = middle
     }
-    // Unter dem Text zählt dessen letzte Zeile.
+    // Below the text, its last line counts.
     val start = if (from(low, 10).any { it != null }) low else (low - LETTERS_PER_LINE).coerceAtLeast(first)
     return from(start, LETTERS_PER_LINE).withIndex().filter { it.value != null }.minByOrNull { (_, box) ->
         val aside = maxOf(box!!.left - x, x - box.right, 0f)
         val away = maxOf(box.top - y, y - box.bottom, 0f)
-        away * 10_000 + aside // Erst die Zeile, dann die Stelle darin.
+        away * 10_000 + aside // First the line, then the position in it.
     }?.let { start + it.index }
 }
 
-/** Geschätzte Stelle im Text, falls Android nur den Rahmen des Textstücks nennt und nicht den der Buchstaben. */
+/** Estimated position in the text if Android only reports the frame of the piece of text and not of its letters. */
 fun estimatedOffset(fragment: Fragment, x: Int, y: Int): Int = with(fragment) {
-    // Buchstaben sind etwa halb so breit wie hoch. Ist mehr Platz da, steht der Text in einer Zeile.
+    // Letters are about half as wide as they are high. If there is more room, the text is on one line.
     val oneLine = right - left > text.length * (bottom - top) / 5
     if (oneLine) text.length * (x - left) / (right - left) else text.length * (y - top) / (bottom - top)
 }
 
-/** Index des ersten Worts des Satzes, der an dieser Stelle des Textstücks steht. */
+/** Index of the first word of the sentence at this position in the piece of text. */
 fun sentenceAt(fragments: List<Fragment>, hit: Int, offset: Int): Int {
     val text = fragments[hit].text
     val end = offset.coerceIn(text.indexOfFirst { !it.isWhitespace() }, text.lastIndex) + 1
@@ -139,8 +141,8 @@ fun sentenceAt(fragments: List<Fragment>, hit: Int, offset: Int): Int {
 }
 
 /**
- * Was gegenüber dem vorigen Bildschirm neu ist. Text, der auf beiden ganz oben oder ganz unten steht,
- * ist fest (Kopfzeile, Cookie-Hinweis) oder schon gelesen; dazwischen überlappen sich Ende und Anfang.
+ * What is new compared to the previous screen. Text at the very top or bottom of both screens is fixed
+ * (header, cookie notice) or already read; in between, the end of one overlaps the start of the other.
  */
 fun unreadFragments(previous: List<Fragment>, visible: List<Fragment>): List<Fragment> {
     val before = previous.map { it.text }
@@ -153,4 +155,63 @@ fun unreadFragments(previous: List<Fragment>, visible: List<Fragment>): List<Fra
     val overlap = (minOf(oldText.size, newText.size) downTo 1)
         .firstOrNull { oldText.takeLast(it) == newText.take(it) } ?: 0
     return visible.subList(header + overlap, visible.size - footer)
+}
+
+private const val CONTEXT_WORDS = 10
+private const val MIN_CONTEXT = 4
+
+/** First and last word of the paragraph that contains the word [at]. */
+private fun paragraphAround(words: List<Word>, at: Int): Pair<Int, Int> {
+    val start = (at - 1 downTo 0).firstOrNull { words[it].endsParagraph }?.plus(1) ?: 0
+    val end = (at..words.lastIndex).firstOrNull { words[it].endsParagraph } ?: words.lastIndex
+    return start to end
+}
+
+/**
+ * Where the word [at] from [spoken] is in [visible]. Its whole paragraph has to match as far as it is visible;
+ * if there are several matches, the words before and after decide.
+ */
+fun findWord(spoken: List<Word>, at: Int, visible: List<Word>): Int? {
+    val (start, end) = paragraphAround(spoken, at)
+    fun matches(j: Int): Boolean {
+        // The start or the end of the visible paragraph may be missing.
+        val (first, last) = paragraphAround(visible, j)
+        return (maxOf(start - at, first - j)..minOf(end - at, last - j)).all { spoken[at + it].text == visible[j + it].text }
+    }
+    fun same(j: Int, distances: IntProgression) = distances.takeWhile {
+        val word = spoken.getOrNull(at + it)
+        word != null && word.text == visible.getOrNull(j + it)?.text
+    }.size
+    val needed = minOf(MIN_CONTEXT, spoken.size - 1, visible.size - 1)
+    return visible.indices.filter { visible[it].text == spoken[at].text && matches(it) }
+        .map { it to same(it, 1..end - at + CONTEXT_WORDS) + same(it, -1 downTo start - at - CONTEXT_WORDS) }
+        .filter { it.second >= needed }
+        .maxByOrNull { it.second }?.first
+}
+
+/** One word by the same rules as in [toWords], also split at dashes. */
+private val WORD = Regex("\\S+?(?:(?<=\\p{L}[—–])(?=\\p{L})|(?=\\s|$))")
+
+/** Piece of text, and position in it, of the word [index] from toWords([fragments]). */
+fun wordPlace(fragments: List<Fragment>, index: Int): Pair<Int, IntRange> {
+    var hit = 0
+    var high = fragments.lastIndex
+    while (hit < high) {
+        val middle = (hit + high) / 2
+        if (toWords(fragments.take(middle + 1)).size > index) high = middle else hit = middle + 1
+    }
+    val before = toWords(fragments.take(hit)).size
+    val inside = WORD.findAll(fragments[hit].text).toList()
+    // If the piece of text starts in the middle of a word, the rest of that word belongs to the previous one.
+    val shared = before + inside.size - toWords(fragments.take(hit + 1)).size
+    return hit to inside[index - before + shared].range
+}
+
+/** Estimated line of a position if Android only reports the frame of the piece of text. */
+fun estimatedLine(fragment: Fragment, offset: Int): Box = with(fragment) {
+    val height = (bottom - top).toFloat()
+    // As in estimatedOffset: letters are about half as wide as they are high.
+    val line = minOf(height, sqrt(2 * height * (right - left) / text.length))
+    val y = top + (height - line) * offset / text.length
+    Box(left.toFloat(), y, right.toFloat(), y + line)
 }

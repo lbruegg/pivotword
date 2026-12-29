@@ -8,6 +8,9 @@
     <string name="end">Ende</string>
     <string name="start_reading">Speedreading starten</string>
     <string name="pick_start">Tippe im Text auf die Stelle, an der es losgehen soll</string>
+    <string name="pick_new_start">An anderer Stelle weiterlesen</string>
+    <string name="undo_restart">Zurück zur vorigen Stelle</string>
+    <string name="undo_failed">Scrolle näher an die vorige Stelle und versuche es noch einmal</string>
     <string name="sentence_back">Satz zurück</string>
     <string name="play_pause">Pause oder weiter</string>
     <string name="slower">Langsamer</string>

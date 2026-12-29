@@ -5,7 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RsvpTest {
-    /** Untereinander stehende Absätze. */
+    /** Paragraphs below each other. */
     private fun page(vararg texts: String) =
         texts.mapIndexed { i, text -> Fragment(text, 0, i * 100, 500, i * 100 + 50) }
 
@@ -30,7 +30,7 @@ class RsvpTest {
         listOf(Word("and"), Word("then"), Word("more", true), Word("Next", true)),
         toWords(listOf(
             Fragment("and then ", 0, 0, 500, 50), Fragment("more", 0, 68, 100, 118),
-            Fragment("Next", 0, 136, 100, 186), // ohne Leerzeichen am Rand: eigener Absatz
+            Fragment("Next", 0, 136, 100, 186), // no space at the edge: separate paragraph
         )),
     )
 
@@ -61,7 +61,7 @@ class RsvpTest {
         listOf(Word("Article"), Word("Talk", true), Word("Top", true)),
         toWords(listOf(
             Fragment("Article", 0, 500, 100, 540), Fragment("Talk", 133, 500, 200, 540),
-            Fragment("Top", 0, 100, 100, 140), // weiter oben: neuer Absatz
+            Fragment("Top", 0, 100, 100, 140), // further up: new paragraph
         )),
     )
 
@@ -96,8 +96,8 @@ class RsvpTest {
         val page = page("One a.", "Two b.", "Three c.")
         assertEquals("One a. Two b. Three c.", startAt(page, 10, 0))
         assertEquals("Two b. Three c.", startAt(page, 10, 125))
-        assertEquals("Three c.", startAt(page, 10, 170)) // Lücke: der nächste Absatz
-        assertEquals("Three c.", startAt(page, 10, 900)) // unter dem Text: der letzte
+        assertEquals("Three c.", startAt(page, 10, 170)) // gap: the next paragraph
+        assertEquals("Three c.", startAt(page, 10, 900)) // below the text: the last one
     }
 
     @Test fun tapBesideTextIgnoresMenuListedFirst() {
@@ -129,13 +129,13 @@ class RsvpTest {
         assertEquals(2, from(text.lastIndex))
     }
 
-    /** 10 Buchstaben je Zeile, jeder 10 breit und 20 hoch. */
+    /** 10 letters per line, each 10 wide and 20 high. */
     private fun letter(i: Int, scrolled: Int) =
         Box(i % 10 * 10f, i / 10 * 20f - scrolled, i % 10 * 10f + 10, i / 10 * 20f + 20 - scrolled)
 
     @Test fun findsLetterInLongScrolledText() {
         var asked = 0
-        // Wie Chrome: Buchstaben außerhalb liegen ohne Höhe am Rand.
+        // Like Chrome: letters outside lie at the edge without any height.
         val found = letterAt(100_000, 35f, 110f) { start, count ->
             asked += count
             List(count) { i -> letter(start + i, 40_000).let { it.copy(top = it.top.coerceIn(0f, 500f), bottom = it.bottom.coerceIn(0f, 500f)) } }
@@ -145,7 +145,7 @@ class RsvpTest {
     }
 
     @Test fun findsLetterWhenOnlyVisibleOnesAreKnown() {
-        // Wie TextView: nichts für Buchstaben außerhalb und für Zeilenumbrüche.
+        // Like TextView: nothing for letters outside and for line breaks.
         fun find(x: Float, y: Float) = letterAt(30_000, x, y) { start, count ->
             List(count) { i -> letter(start + i, 40_000).takeIf { it.top in 0f..480f && (start + i) % 10 != 9 } }
         }
@@ -200,4 +200,47 @@ class RsvpTest {
         listOf("a", "...", "b"),
         unread(listOf("x", "..."), listOf("a", "...", "b")),
     )
+
+    private fun spoken(text: String) = text.split(" ").map { Word(it) }
+
+    @Test fun findsTheWordByItsNeighbours() {
+        val read = spoken("the cat saw the dog and the bird near the old house")
+        assertEquals(4, findWord(read, 6, spoken("saw the dog and the bird near the old house")))
+        assertEquals(null, findWord(read, 6, spoken("somewhere else the sun was shining on the hill")))
+        assertEquals(0, findWord(spoken("End."), 0, spoken("End.")))
+    }
+
+    @Test fun similarParagraphIsNotMistakenForTheRightOne() {
+        fun page(numbers: IntRange) = toWords(numbers.map {
+            Fragment("M$it This is sentence number $it, written for a test. It has a comma, a few more words, and then it stops.", 0, it * 100, 900, it * 100 + 50)
+        })
+        val read = page(1..7)
+        for (at in read.indices) {
+            assertEquals(at, findWord(read, at, page(1..9)))
+            assertEquals((at - 3 * 22).takeIf { it >= 0 }, findWord(read, at, page(4..11)))
+        }
+    }
+
+    @Test fun findsTheWordInACutOffParagraphBelowAFixedHeader() {
+        val header = listOf(Word("Menu"), Word("Login", endsParagraph = true))
+        assertEquals(3, findWord(spoken("a b c d e f g h i"), 5, header + spoken("e f g h i")))
+    }
+
+    @Test fun everyWordIsFoundInItsFragment() {
+        val fragments = listOf(
+            Fragment("One two—three ", 0, 0, 200, 40), Fragment("link", 200, 0, 300, 40),
+            Fragment("ed, four – five.", 300, 0, 500, 40), Fragment("  Next\nparagraph a—1 end", 0, 100, 500, 140),
+        )
+        val words = toWords(fragments)
+        assertEquals("linked,", words[3].text)
+        val found = words.indices.map { i -> wordPlace(fragments, i).let { (hit, range) -> fragments[hit].text.substring(range) } }
+        assertEquals(words.map { if (it.text == "linked,") "link" else it.text }, found)
+    }
+
+    @Test fun estimatesTheLineOfAWord() {
+        val fragment = Fragment("x".repeat(100), 0, 100, 500, 300)
+        assertEquals(100f, estimatedLine(fragment, 0).top, 0.1f)
+        assertTrue(estimatedLine(fragment, 99).bottom in 295f..300f)
+        assertEquals(40f, estimatedLine(Fragment("Title", 0, 0, 900, 40), 3).bottom, 0.1f)
+    }
 }

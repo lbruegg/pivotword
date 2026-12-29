@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Der Signaturschlüssel liegt bewusst außerhalb des Projekts. Ohne ihn entsteht eine unsignierte Release-APK.
+// The signing key is deliberately kept outside the project. Without it, the release APK is unsigned.
 val signingDir = File(System.getProperty("user.home"), ".android/reader-app")
 val signing = File(signingDir, "signing.properties").takeIf { it.exists() }
     ?.let { file -> Properties().apply { file.inputStream().use(::load) } }
@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.lbruegg.pivotword"
         minSdk = 23
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
     signingConfigs {
         if (signing != null) create("release") {

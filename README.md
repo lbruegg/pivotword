@@ -8,7 +8,7 @@ No copying, no sharing, no importing. Tap the floating bubble and start reading.
 **[Download the APK](https://github.com/lbruegg/pivotword/releases/latest)** · Android 6 or newer · free and open source (GPLv3) · no internet permission
 
 <p align="center">
-  <img src="docs/images/demo.gif" width="560" alt="Tapping the bubble opens a window that shows the page word by word">
+  <img src="docs/images/demo.gif" width="560" alt="Tapping the bubble opens a window that shows the page word by word; pausing highlights the word in the text">
 </p>
 
 ## Why it helps
@@ -18,10 +18,11 @@ Pivotword takes the jumps away: every word appears in the same place, with one r
 This method is called RSVP, short for rapid serial visual presentation.
 
 <p align="center">
-  <img src="docs/images/screen-1.png" width="24%" alt="A page of text with the floating bubble at the right edge">
-  <img src="docs/images/screen-2.png" width="24%" alt="The reading window showing a single word with one red letter">
-  <img src="docs/images/screen-4.png" width="24%" alt="The dimmed page with the hint: Tap the text where you want to start">
-  <img src="docs/images/screen-3.png" width="24%" alt="The list in which you select the apps to read in">
+  <img src="docs/images/screen-1.png" width="19%" alt="A page of text with the floating bubble at the right edge">
+  <img src="docs/images/screen-2.png" width="19%" alt="The reading window showing a single word with one red letter">
+  <img src="docs/images/screen-5.png" width="19%" alt="Reading is paused and the current word is highlighted in the text">
+  <img src="docs/images/screen-4.png" width="19%" alt="The dimmed page with the hint: Tap the text where you want to start">
+  <img src="docs/images/screen-3.png" width="19%" alt="The list in which you select the apps to read in">
 </p>
 
 ## Features
@@ -29,6 +30,9 @@ This method is called RSVP, short for rapid serial visual presentation.
 - **Works where you read.** Use it in your browser, news app or e-book app, as long as the app shows real text.
 - **Start anywhere.** Hold the bubble, then tap the text, and reading begins with that sentence.
   Handy for skipping to the comments or picking up a book in the middle of a page.
+  While reading, ⌖ lets you tap a new spot, and ↶ takes you back if that was a mistake.
+- **Never lose your place.** Pause, and the current word is highlighted in the text.
+  Close the reading window, and the highlight stays for a few seconds so you can read on normally.
 - **Keeps going by itself.** It scrolls down and reads on until the end of the page or chapter.
 - **Natural rhythm.** Commas, full stops and paragraphs get a longer pause.
 - **Your speed.** Choose from 100 to 1000 words per minute while you read.
@@ -47,7 +51,7 @@ This method is called RSVP, short for rapid serial visual presentation.
 4. Open something to read and tap the bubble, or hold it to choose where to start.
 
 Reading starts at the topmost visible paragraph. To start somewhere else, hold the bubble,
-then tap the text at that spot, or swipe to cancel.
+then tap the text at that spot, or swipe to cancel. In the reading window, ⌖ does the same.
 When it says "End", go to the next chapter or page and press play.
 
 ## Privacy
@@ -58,7 +62,7 @@ That is a powerful permission, so here is what this one does with it:
 - It only reads in the apps you select. None are selected at first. While the bubble or reading window is open,
   it also checks which app is in front, so it can hide itself.
 - It reads text only after you tap the bubble, or hold it and then tap the text.
-  It keeps the text in memory until you close the reading window.
+  It keeps the text in memory until you close the reading window and your place has been highlighted.
 - The reading window doesn't show up in screenshots or recordings, and it closes when the screen turns off.
 - It has no internet permission and doesn't pass your text on to other apps.
 - Only your app selection, the speed and the bubble position are stored, never the text you read.
@@ -66,7 +70,7 @@ That is a powerful permission, so here is what this one does with it:
 You don't have to take my word for it:
 
 - **On your device:** open the app info of Pivotword and look at its permissions. Internet access isn't listed.
-- **In the APK:** `aapt2 dump permissions pivotword-1.3.apk` lists no permissions at all.
+- **In the APK:** `aapt2 dump permissions pivotword-1.4.apk` lists no permissions at all.
 - **In the code:** see the [manifest](app/src/main/AndroidManifest.xml) and the
   [service that reads the text](app/src/main/java/io/github/lbruegg/pivotword/ReaderService.kt).
 - **Your download:** the release page shows the SHA-256 checksum of the APK.
@@ -77,8 +81,13 @@ You don't have to take my word for it:
 - Very old browsers, such as the one that came with Android 6, don't offer the text of web pages in a readable form.
 - Text has to be available to accessibility services. Apps that draw pages as images won't work.
   The same goes for apps that offer their text only as a description, such as many Flutter apps.
-- On Android 7 and older, and in apps that don't tell where each letter is, a chosen starting point is estimated.
-  It can be off by several sentences, or by more if the paragraph is partly off screen.
+- On Android 7 and older, and in apps that don't tell where each letter is, a chosen starting point and the highlight
+  are estimated. They can be off by a sentence or so. In the middle of a paragraph longer than the screen,
+  there is no highlight on Android 7 and older, and a chosen starting point can be far off.
+- To show your place, pausing or closing can scroll back up to two pages, and ↶ a few more.
+  If ↶ can't find the previous spot, scroll closer to it and tap ↶ again.
+- Reading may go on while the notification shade is open.
+- If the reading window covers the highlighted word, move or close the window to see it.
 - On web pages, menus and captions that are on screen are read as well. If a fixed bar changes its text while
   scrolling, such as a progress display, some paragraphs may be repeated.
 - It scrolls down, but doesn't turn pages sideways. In a paged reader, turn the page yourself and press play.

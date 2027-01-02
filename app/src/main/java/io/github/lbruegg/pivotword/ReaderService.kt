@@ -40,6 +40,8 @@ private const val MAX_MISSES = 6
 private const val MAX_SEARCH_SCROLLS = 2
 private const val UNDO_WORDS = 5
 private const val UNDO_SEARCH_SCROLLS = 8
+private const val LETTER_TRIES = 5
+private const val LETTER_WAIT_MS = 100L
 private const val MARK_AFTER_CLOSE_MS = 6000L
 private const val SYSTEM_UI = "com.android.systemui"
 
@@ -78,7 +80,12 @@ class ReaderService : AccessibilityService() {
     private var search: Runnable? = null
     private var moved = 0 // Pages by which the running search has moved the text.
     private var marking = false
+    private var markDue = false
+    private var searched = false // Since the last pause, scrolling has been tried to find the word.
     private var undoing = false
+    private var askedLetters = 0
+    private var closedArea: AccessibilityNodeInfo? = null // Only this page may be searched after closing.
+    private var marked: Marked? = null
 
     override fun onServiceConnected() {
         wpm = prefs.getInt("wpm", 250)
@@ -89,7 +96,9 @@ class ReaderService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && search == null) followScroll()
+        if (search == null) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) followContent() else followScroll()
+        }
         showBubbleIfReadable()
     }
 
@@ -97,7 +106,9 @@ class ReaderService : AccessibilityService() {
         if (bubble == null && panel == null && targetRoot() != null) showBubble()
     }
 
-    override fun onInterrupt() = pause()
+    override fun onInterrupt() {
+        if (playing || undoing) markPosition()
+    }
 
     override fun onDestroy() {
         prefs.unregisterOnSharedPreferenceChangeListener(appsChanged)
@@ -202,33 +213,39 @@ class ReaderService : AccessibilityService() {
     }
 
     /** Positions of the letters of an element, as far as the app reports them. */
-    private inner class Letters(private val node: AccessibilityNodeInfo, private val length: Int) {
-        private var asked = 0
+    private inner class Letters(private val node: AccessibilityNodeInfo, private val length: Int, tries: Int = 10) {
         var failed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
             private set
         var whole = Box(0f, 0f, 0f, 0f)
+            private set
+        var loading = false
             private set
 
         init {
             // While Chrome is still loading the positions, it reports the whole paragraph for every letter,
             // and for single spaces even afterwards.
-            var tries = 0
+            var left = tries
             while (true) {
                 val first = ask(0, minOf(3, length)) ?: break
                 whole = Rect().also(node::getBoundsInScreen).let { Box(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat()) }
                 if (first.any { it != whole }) break
-                if (length == 1 || ++tries > 10) failed = true else SystemClock.sleep(50)
+                if (length > 1 && left-- > 0) {
+                    SystemClock.sleep(50)
+                } else {
+                    failed = true
+                    loading = length > 1
+                }
             }
         }
 
         // Chrome sometimes still answers the previous request. That only shows if it asked for a different count.
         private fun ask(start: Int, count: Int): List<Box?>? {
             if (failed || count == 0) return null
-            asked = if (count == asked && count > 1) count - 1 else count
+            askedLetters = if (count == askedLetters && count > 1) count - 1 else count
             repeat(5) {
-                val boxes = letterBoxes(node, start, asked)
+                val boxes = letterBoxes(node, start, askedLetters)
                 if (boxes == null) { failed = true; return null }
-                if (boxes.size == asked) return boxes
+                if (boxes.size == askedLetters) return boxes
             }
             failed = true
             return null
@@ -236,6 +253,10 @@ class ReaderService : AccessibilityService() {
 
         /** At most [count] frames, sometimes one less; null for letters without a frame of their own. */
         fun boxes(start: Int, count: Int): List<Box?>? = ask(start, count)?.map { box -> box.takeIf { it != whole } }
+
+        /** Exactly [count] frames: after an answer with one less, the full count can be asked for. */
+        fun allBoxes(start: Int, count: Int): List<Box?>? =
+            boxes(start, count)?.let { if (it.size < count) boxes(start, count) else it }
     }
 
     /** The frame of an element is cut off at the edge of the screen, but its letters still reveal the position. */
@@ -325,7 +346,8 @@ class ReaderService : AccessibilityService() {
         val start = (before.index - 1 - UNDO_WORDS).coerceAtLeast(0)
         val scrolls = scrollsSinceRestart + UNDO_SEARCH_SCROLLS
         searchAfter(settleTime()) {
-            searchPosition(before.words, start, scrolls, rebuild = true, missing = { clearMark(); pause(); showHint(R.string.undo_failed) }) {
+            val missing = { markPosition(); showHint(R.string.undo_failed) }
+            searchPosition(before.words, start, scrolls, thenDown = UNDO_SEARCH_SCROLLS, rebuild = true, missing = missing) {
                 index = start
                 undo = null
                 undoButton.visibility = View.INVISIBLE
@@ -371,6 +393,7 @@ class ReaderService : AccessibilityService() {
         }
         clearMark()
         playing = true
+        searched = false
         playButton.text = "❚❚"
         panel?.keepScreenOn = true
         handler.removeCallbacks(tick)
@@ -401,6 +424,7 @@ class ReaderService : AccessibilityService() {
             if (atEnd && index >= words.size) {
                 wordView.word = getString(R.string.end)
                 pause()
+                searched = true // Closing leaves the page where it is.
             } else {
                 handler.postDelayed(this, 100)
             }
@@ -440,17 +464,25 @@ class ReaderService : AccessibilityService() {
     // --- Reading position in the text ---
 
     private fun markPosition() {
+        val undone = undoing
         pause()
         clearMark()
         marking = true
-        markWord(MAX_SEARCH_SCROLLS)
+        if (!undone) return markWord(MAX_SEARCH_SCROLLS)
+        searchAfter(settleTime()) { scrollBack { if (marking) markWord(MAX_SEARCH_SCROLLS, undone = true) } }
     }
 
     private fun clearMark() {
         marking = false
         undoing = false
+        markDue = false
         handler.removeCallbacks(markAgain)
-        if (panel != null) mark?.boxes = emptyList() else removeMark()
+        if (panel != null) hideBoxes() else removeMark()
+    }
+
+    private fun hideBoxes() {
+        mark?.boxes = emptyList()
+        marked = null
     }
 
     private val removeMark = Runnable { removeMark() }
@@ -459,18 +491,42 @@ class ReaderService : AccessibilityService() {
         handler.removeCallbacks(removeMark)
         mark?.let(::remove)
         mark = null
+        marked = null
     }
 
     /** If the text moves, the highlight moves along; without the reading window it disappears. */
     private fun followScroll() {
         if (panel == null) return removeMark()
         if (!marking) return
-        mark?.boxes = emptyList()
-        handler.removeCallbacks(markAgain)
-        handler.postDelayed(markAgain, 400)
+        hideBoxes()
+        markSoon(400)
     }
 
-    private val markAgain = Runnable { if (search == null && marking) markWord(0) }
+    /** The highlighted piece of text, to notice when it moves or disappears without scrolling. */
+    private class Marked(private val node: AccessibilityNodeInfo) {
+        private val text = node.text?.toString()
+        private val frame = Rect().also(node::getBoundsInScreen)
+
+        fun unchanged() = node.refresh() && node.isVisibleToUser && node.text?.toString() == text &&
+            Rect().also(node::getBoundsInScreen) == frame
+    }
+
+    /** Some pages change all the time. So the highlight stays until it is checked, and that isn't put off again. */
+    private fun followContent() {
+        if (markDue || marked?.unchanged() == true) return
+        if (panel == null) removeMark() else if (marking) markSoon(SCROLL_SETTLE_MS)
+    }
+
+    private fun markSoon(wait: Long) {
+        markDue = true
+        handler.removeCallbacks(markAgain)
+        handler.postDelayed(markAgain, wait)
+    }
+
+    private val markAgain = Runnable {
+        markDue = false
+        if (search == null && marking) markWord(if (searched) 0 else MAX_SEARCH_SCROLLS)
+    }
 
     private fun stopSearch() {
         search?.let(handler::removeCallbacks)
@@ -483,13 +539,21 @@ class ReaderService : AccessibilityService() {
     /** Right after scrolling, the text has to settle first. */
     private fun settleTime() = if (search != null) SCROLL_SETTLE_MS else 0
 
-    /** Highlights the word shown and scrolls at most [scrolls] times to find it. */
-    private fun markWord(scrolls: Int) {
+    /**
+     * Highlights the word shown and scrolls at most [scrolls] times to find it. Scrolling back after an undo search
+     * that was [undone] can end up to a page too high, because the last page at the edge is only a part of one.
+     */
+    private fun markWord(scrolls: Int, undone: Boolean = false) {
+        if (scrolls > 0) searched = true
         val spoken = words.toList()
         val at = shownWord()
         // If a cancelled search has moved the page, the word is only visible again after scrolling back.
-        val missing = { if (scrolls > 0) markWord(0) }
-        searchAfter(settleTime()) { searchPosition(spoken, at, scrolls, missing = missing) { if (!playing) mark?.boxes = it } }
+        val missing = { if (scrolls > 0) markWord(0) else hideBoxes() }
+        searchAfter(settleTime()) {
+            searchPosition(spoken, at, scrolls, thenDown = if (undone) 1 else 0, rebuild = undone, missing = missing) {
+                if (!playing) mark?.boxes = it
+            }
+        }
     }
 
     /** While search is set, loadMore doesn't scroll, and scroll events count as our own. */
@@ -501,38 +565,47 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun inReadingArea(step: (AccessibilityNodeInfo) -> Unit) {
-        // After closing, no other selected app may be read or scrolled.
-        val area = textArea()?.takeIf { it.packageName?.toString() == readingPackage }
+        // After closing, no other selected app and no other page may be read or scrolled.
+        val area = textArea()?.takeIf { it.packageName?.toString() == readingPackage && (panel != null || it == closedArea) }
         if (area != null) return step(area)
         // For example because of the notifications. If the app stays away, watch closes the reading window.
         if (panel != null) searchAfter(SCROLL_SETTLE_MS) { inReadingArea(step) }
     }
 
+    /** Searches upwards, then [thenDown] pages downwards from where it started. */
     private fun searchPosition(
-        spoken: List<Word>, at: Int, scrolls: Int, rebuild: Boolean = false, missing: () -> Unit = {}, found: (List<Box>) -> Unit,
+        spoken: List<Word>, at: Int, scrolls: Int, down: Boolean = false, thenDown: Int = 0, rebuild: Boolean = false,
+        letterTries: Int = LETTER_TRIES, missing: () -> Unit = {}, found: (List<Box>) -> Unit,
     ): Unit = inReadingArea { area ->
-        fun again(scrolls: Int) = searchPosition(spoken, at, scrolls, rebuild, missing, found)
+        fun again(scrolls: Int, letterTries: Int = LETTER_TRIES) =
+            searchPosition(spoken, at, scrolls, down, thenDown, rebuild, letterTries, missing, found)
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         val visible = visibleFragments(area, nodes)
         val visibleWords = toWords(visible)
         val hit = findWord(spoken, at, visibleWords)
-        var below = false
+        var below = down
         if (hit != null) {
             val (number, letters) = wordPlace(visible, hit)
-            val place = placeOnScreen(area, nodes[number], visible[number], letters)
+            val place = placeOnScreen(area, nodes[number], visible[number], letters, letterTries > 0)
+            if (place.loading) return@inReadingArea searchAfter(LETTER_WAIT_MS) { again(scrolls, letterTries - 1) }
             below = place.below
             if (place.boxes.isNotEmpty() || place.unknown || scrolls == 0) {
                 if ((moved != 0 || rebuild) && panel != null) {
                     // Continue with what is visible now, otherwise the page would be read twice.
+                    val rebuilt = spoken.take(at + 1) + visibleWords.drop(hit + 1)
+                    // Resumed in the meantime and already past this page: back to the one being read.
+                    if (!undoing && index > rebuilt.size) return@inReadingArea scrollBack { markAgain.run() }
                     words.clear()
-                    words += spoken.take(at + 1) + visibleWords.drop(hit + 1)
+                    words += rebuilt
                     index = minOf(index, words.size)
                     lastVisible = visible
                     atEnd = false
                     emptyScrolls = 0
                 }
                 moved = 0
-                return@inReadingArea found(place.boxes)
+                found(place.boxes)
+                if (!playing) marked = Marked(nodes[number])
+                return@inReadingArea
             }
         }
         if (scrolls > 0 && scroll(area, below)) {
@@ -541,7 +614,10 @@ class ReaderService : AccessibilityService() {
         } else if (hit != null && scrolls > 0) {
             again(0)
         } else {
-            scrollBack(missing)
+            scrollBack {
+                if (thenDown == 0) missing()
+                else searchPosition(spoken, at, thenDown, down = true, rebuild = rebuild, missing = missing, found = found)
+            }
         }
     }
 
@@ -556,14 +632,17 @@ class ReaderService : AccessibilityService() {
         searchAfter(SCROLL_SETTLE_MS) { scrollBack(done) }
     }
 
-    private class Place(val boxes: List<Box>, val below: Boolean = false, val unknown: Boolean = false)
+    private class Place(
+        val boxes: List<Box>, val below: Boolean = false, val unknown: Boolean = false, val loading: Boolean = false,
+    )
 
     /** Frames of a word, one per line. Empty if it is not visible at the moment. */
-    private fun placeOnScreen(area: AccessibilityNodeInfo, node: AccessibilityNodeInfo, fragment: Fragment, word: IntRange): Place {
-        val letters = Letters(node, fragment.text.length)
-        // One letter more, because the answer may contain one less.
-        val count = word.last - word.first + 1
-        val boxes = letters.boxes(word.first, minOf(count + 1, fragment.text.length - word.first))?.take(count)
+    private fun placeOnScreen(
+        area: AccessibilityNodeInfo, node: AccessibilityNodeInfo, fragment: Fragment, word: IntRange, mayWait: Boolean,
+    ): Place {
+        val letters = Letters(node, fragment.text.length, tries = 0)
+        if (letters.loading && mayWait) return Place(emptyList(), loading = true)
+        val boxes = letters.allBoxes(word.first, word.last - word.first + 1)
             ?: listOf(estimatedLine(wholeFrame(area, node, fragment) ?: return Place(emptyList(), unknown = true), word.first))
         val bounds = Rect().also(area::getBoundsInScreen)
         val known = boxes.filterNotNull()
@@ -805,16 +884,21 @@ class ReaderService : AccessibilityService() {
         val at = shownWord()
         val wait = settleTime()
         // Pausing has already scrolled back. Whatever was moved after that should stay as it is.
-        val scrolls = if (playing || search != null) MAX_SEARCH_SCROLLS else 0
+        val scrolls = if (!searched || search != null) MAX_SEARCH_SCROLLS else 0
+        val area = textArea()
+        val undone = undoing
+        val movedBefore = moved
         closePanel()
-        searchAfter(wait) {
-            searchPosition(spoken, at, scrolls) {
+        closedArea = area
+        moved = movedBefore
+        fun show(scrolls: Int, thenDown: Int = 0): Unit =
+            searchPosition(spoken, at, scrolls, thenDown = thenDown, missing = { if (scrolls > 0) show(0) }) {
                 showMarkView()
                 mark?.boxes = it
                 handler.postDelayed(removeMark, MARK_AFTER_CLOSE_MS)
-                searchAfter(400) {} // Wait for late events from our own scrolling.
+                searchAfter(400) { followContent() } // Wait for late events from our own scrolling.
             }
-        }
+        searchAfter(wait) { if (undone) scrollBack { show(scrolls, thenDown = 1) } else show(scrolls) }
     }
 
     private fun closePanel() {
@@ -833,7 +917,9 @@ class ReaderService : AccessibilityService() {
         search = null
         moved = 0
         marking = false
+        markDue = false
         undoing = false
+        closedArea = null
         removeMark()
         hideHint()
         lastVisible = emptyList()

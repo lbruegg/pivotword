@@ -120,6 +120,9 @@ class RsvpTest {
         assertEquals("Done.", startAt(line, 390, 5))
     }
 
+    @Test fun estimatesThePositionInVeryLongText() =
+        assertEquals(25_000, estimatedOffset(Fragment("x".repeat(50_000), 0, 0, 1000, 66_000), 100, 33_000))
+
     @Test fun startsAtSentenceAroundLetter() {
         val text = "One two. Three four."
         fun from(offset: Int) = sentenceAt(listOf(Fragment(text, 0, 0, 100, 100)), 0, offset)
@@ -224,6 +227,30 @@ class RsvpTest {
     @Test fun findsTheWordInACutOffParagraphBelowAFixedHeader() {
         val header = listOf(Word("Menu"), Word("Login", endsParagraph = true))
         assertEquals(3, findWord(spoken("a b c d e f g h i"), 5, header + spoken("e f g h i")))
+    }
+
+    @Test fun findsTheWordWhenTheLinkBeforeItHasScrolledOff() {
+        val link = Fragment("link", 210, 0, 300, 40)
+        val rest = Fragment(", more text follows here now and wraps on.", 0, 0, 500, 120)
+        val visible = toWords(listOf(rest))
+        for (start in listOf(listOf(Fragment("See the", 0, 0, 200, 40), link), listOf(link))) {
+            val read = toWords(start + rest)
+            assertEquals(2, findWord(read, read.indexOfFirst { it.text == "text" }, visible))
+            assertEquals(read.indexOfFirst { it.text == "text" }, findWord(visible, 2, read)) // scrolled the other way
+        }
+    }
+
+    @Test fun findsTheWordWhenTheLinkAfterItIsBelowTheScreen() {
+        val start = Fragment("Some more text comes before the (", 0, 0, 400, 40)
+        val read = toWords(listOf(start, Fragment("link", 400, 0, 480, 40), Fragment(") and after it.", 480, 0, 700, 40)))
+        assertEquals("(link)", read[6].text)
+        assertEquals(2, findWord(read, 2, toWords(listOf(start))))
+    }
+
+    @Test fun numberedParagraphIsNotMistakenForAnother() {
+        val other = spoken("11. all of this is the same text")
+        assertEquals(null, findWord(spoken("1. all of this is the same text"), 3, other))
+        assertEquals(null, findWord(spoken("Item 1. all of this is the same text"), 4, other))
     }
 
     @Test fun everyWordIsFoundInItsFragment() {

@@ -128,8 +128,9 @@ fun letterAt(length: Int, x: Float, y: Float, boxes: (start: Int, count: Int) ->
 /** Estimated position in the text if Android only reports the frame of the piece of text and not of its letters. */
 fun estimatedOffset(fragment: Fragment, x: Int, y: Int): Int = with(fragment) {
     // Letters are about half as wide as they are high. If there is more room, the text is on one line.
-    val oneLine = right - left > text.length * (bottom - top) / 5
-    if (oneLine) text.length * (x - left) / (right - left) else text.length * (y - top) / (bottom - top)
+    val length = text.length.toLong() // Int would overflow for very long text.
+    val oneLine = right - left > length * (bottom - top) / 5
+    (if (oneLine) length * (x - left) / (right - left) else length * (y - top) / (bottom - top)).toInt()
 }
 
 /** Index of the first word of the sentence at this position in the piece of text. */
@@ -168,6 +169,18 @@ private fun paragraphAround(words: List<Word>, at: Int): Pair<Int, Int> {
 }
 
 /**
+ * Whether one is the rest of the other because a link in the middle of the word is off the screen ("link," and ",").
+ * [more] is the number of words by which the spoken paragraph goes on beyond the visible one, negative the other way.
+ * If it is 0, only punctuation counts as a rest; otherwise "1." would match "11.".
+ */
+private fun cutOff(spoken: String, visible: String, more: Int, atStart: Boolean): Boolean {
+    val visibleIsRest = if (more == 0) visible.length < spoken.length else more > 0
+    val (rest, whole) = if (visibleIsRest) visible to spoken else spoken to visible
+    if (more == 0 && rest.any { it.isLetterOrDigit() }) return false
+    return if (atStart) whole.endsWith(rest) else whole.startsWith(rest)
+}
+
+/**
  * Where the word [at] from [spoken] is in [visible]. Its whole paragraph has to match as far as it is visible;
  * if there are several matches, the words before and after decide.
  */
@@ -176,7 +189,14 @@ fun findWord(spoken: List<Word>, at: Int, visible: List<Word>): Int? {
     fun matches(j: Int): Boolean {
         // The start or the end of the visible paragraph may be missing.
         val (first, last) = paragraphAround(visible, j)
-        return (maxOf(start - at, first - j)..minOf(end - at, last - j)).all { spoken[at + it].text == visible[j + it].text }
+        val from = maxOf(start - at, first - j)
+        val to = minOf(end - at, last - j)
+        return (from..to).all {
+            val a = spoken[at + it].text
+            val b = visible[j + it].text
+            a == b || it == from && cutOff(a, b, (first - j) - (start - at), atStart = true) ||
+                it == to && cutOff(a, b, (end - at) - (last - j), atStart = false)
+        }
     }
     fun same(j: Int, distances: IntProgression) = distances.takeWhile {
         val word = spoken.getOrNull(at + it)

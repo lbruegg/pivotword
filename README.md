@@ -70,7 +70,7 @@ That is a powerful permission, so here is what this one does with it:
 You don't have to take my word for it:
 
 - **On your device:** open the app info of Pivotword and look at its permissions. Internet access isn't listed.
-- **In the APK:** `aapt2 dump permissions pivotword-1.4.apk` lists no permissions at all.
+- **In the APK:** `aapt2 dump permissions pivotword-1.5.apk` lists no permissions at all.
 - **In the code:** see the [manifest](app/src/main/AndroidManifest.xml) and the
   [service that reads the text](app/src/main/java/io/github/lbruegg/pivotword/ReaderService.kt).
 - **Your download:** the release page shows the SHA-256 checksum of the APK.
@@ -84,7 +84,9 @@ You don't have to take my word for it:
 - On Android 7 and older, and in apps that don't tell where each letter is, a chosen starting point and the highlight
   are estimated. They can be off by a sentence or so. In the middle of a paragraph longer than the screen,
   there is no highlight on Android 7 and older, and a chosen starting point can be far off.
-- To show your place, pausing or closing can scroll back up to two pages, and ↶ a few more.
+- To show your place, pausing or closing can scroll back up to two pages.
+- ↶ searches upwards past everything you have read since you chose the new spot, plus a few pages, and then
+  a few pages downwards. If you tap pause or close the window meanwhile, it scrolls back to where you were.
   If ↶ can't find the previous spot, scroll closer to it and tap ↶ again.
 - Reading may go on while the notification shade is open.
 - If the reading window covers the highlighted word, move or close the window to see it.
